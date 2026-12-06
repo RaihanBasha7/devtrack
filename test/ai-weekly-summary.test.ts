@@ -9,7 +9,8 @@
  * Concurrency       — simulated claim loss (mock returns zero rows)
  * Rollback          — CAS release after a failed generation, release failures
  * Input validation  — missing fields, wrong types, invalid trend values,
- *                     null topRepo, float streak
+ *                     null topRepo, float streak, oversized request bodies
+ * Localization      — requested UI locale is forwarded to the AI service
  * AI service call   — success path, service unavailable (503), DB error (500)
  * Security          — API key never in response
  *
@@ -545,6 +546,17 @@ describe("POST /api/ai/weekly-summary", () => {
 
   // ── Input validation ────────────────────────────────────────────────────────
 
+  it("rejects oversized request bodies before claiming quota or calling AI", async () => {
+    const { POST } = await import("@/app/api/ai/weekly-summary/route");
+    const res = await POST(
+      makePostRequest({ ...VALID_METRICS, topRepo: "x".repeat(9000) })
+    );
+
+    expect(res.status).toBe(413);
+    expect(mocks.claim).not.toHaveBeenCalled();
+    expect(mocks.generateWeeklySummary).not.toHaveBeenCalled();
+  });
+
   it("returns 400 for a non-JSON body", async () => {
     const req = new Request("http://localhost/api/ai/weekly-summary", {
       method: "POST",
@@ -656,6 +668,34 @@ describe("POST /api/ai/weekly-summary", () => {
     expect(body.summary.length).toBeGreaterThan(0);
     expect(body.generatedAt).toBeTruthy();
     expect(body.rateLimitReset).toBeTruthy();
+  });
+
+  it("generates the summary in the language the user picked for the UI", async () => {
+    const { POST } = await import("@/app/api/ai/weekly-summary/route");
+    const req = new Request("http://localhost/api/ai/weekly-summary", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        cookie: "devtrack-locale=es",
+      },
+      body: JSON.stringify(VALID_METRICS),
+    });
+
+    const res = await POST(req);
+
+    expect(res.status).toBe(200);
+    expect(mocks.generateWeeklySummary).toHaveBeenCalledWith(VALID_METRICS, {
+      locale: "es",
+    });
+  });
+
+  it("generates the summary in English when no language is set", async () => {
+    const { POST } = await import("@/app/api/ai/weekly-summary/route");
+    await POST(makePostRequest(VALID_METRICS));
+
+    expect(mocks.generateWeeklySummary).toHaveBeenCalledWith(VALID_METRICS, {
+      locale: "en",
+    });
   });
 
   it("rateLimitReset is approximately 24 hours in the future", async () => {

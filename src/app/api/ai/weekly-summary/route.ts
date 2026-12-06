@@ -14,7 +14,9 @@
  *   response or client-accessible bundle.
  * - Metrics are validated server-side before the prompt is built.
  * - String fields (topRepo) are truncated to prevent over-long inputs.
- * - Rate limit is enforced server-side via users.last_ai_summary_at.
+ * - Request bodies are read with a hard byte limit (413 when exceeded).
+ * - Rate limit is claimed atomically via users.last_ai_summary_at before
+ *   calling the model, preventing concurrent requests from bypassing it.
  *
  * Rate limit
  * ----------
@@ -40,6 +42,8 @@ import {
   WEEKLY_SUMMARY_RATE_LIMIT_MS,
   type WeeklySummaryClaim,
 } from "@/lib/ai-summary-quota";
+import { readBoundedText, RequestBodyTooLargeError } from "@/lib/request-body";
+import { getAiLocaleFromRequest } from "@/lib/ai-language";
 
 export const dynamic = "force-dynamic";
 
@@ -47,6 +51,7 @@ export const dynamic = "force-dynamic";
 
 const RATE_LIMIT_MS = WEEKLY_SUMMARY_RATE_LIMIT_MS;
 const MAX_REPO_NAME_LENGTH = 200; // guard against oversized string inputs
+const MAX_REQUEST_BODY_BYTES = 8192;
 
 // ── Input validation ─────────────────────────────────────────────────────────
 
@@ -224,7 +229,22 @@ export async function POST(req: Request): Promise<NextResponse> {
     return NextResponse.json({ error: "User not found" }, { status: 404 });
   }
 
-  // 3. Quota pre-check — a cheap fast path that keeps the existing
+  // 3. Read the request with a hard byte limit so oversized bodies are
+  //    rejected before any quota or provider work.
+  let bodyText: string;
+  try {
+    bodyText = await readBoundedText(req, MAX_REQUEST_BODY_BYTES);
+  } catch (error) {
+    if (error instanceof RequestBodyTooLargeError) {
+      return NextResponse.json({ error: "Request too large" }, { status: 413 });
+    }
+    return NextResponse.json(
+      { error: "Request body must be valid JSON" },
+      { status: 400 }
+    );
+  }
+
+  // 4. Quota pre-check — a cheap fast path that keeps the existing
   //    "429 before 400" precedence and avoids validating a rejected request.
   //    It is NOT authoritative; the atomic claim below decides.
   const { data: userRow, error: userError } = await supabaseAdmin
@@ -248,10 +268,10 @@ export async function POST(req: Request): Promise<NextResponse> {
     }
   }
 
-  // 4. Parse and validate request body
+  // 5. Parse and validate the bounded body.
   let rawBody: unknown;
   try {
-    rawBody = await req.json();
+    rawBody = JSON.parse(bodyText);
   } catch {
     return NextResponse.json(
       { error: "Request body must be valid JSON" },
@@ -264,7 +284,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     return NextResponse.json({ error: validation.message }, { status: 400 });
   }
 
-  // 5. Atomically claim the 24-hour window. Only the request that wins this
+  // 6. Atomically claim the 24-hour window. Only the request that wins this
   //    conditional UPDATE may call the AI service.
   const claim = await claimWeeklySummaryQuota(
     user.id,
@@ -304,11 +324,15 @@ export async function POST(req: Request): Promise<NextResponse> {
     return rateLimitedResponse(lastAt);
   }
 
-  // 6. Generate AI summary. The claim is released if generation does not
-  //    produce a summary, restoring the quota this request consumed.
+  // 7. Generate AI summary in the language the user picked for the UI. The
+  //    claim is released if generation does not produce a summary, restoring
+  //    the quota this request consumed. Provider exceptions propagate
+  //    unchanged after the rollback attempt.
   let summary: string | null;
   try {
-    summary = await generateWeeklySummary(validation.metrics);
+    summary = await generateWeeklySummary(validation.metrics, {
+      locale: getAiLocaleFromRequest(req),
+    });
   } catch (error) {
     await releaseClaim(user.id, claim);
     throw error;
@@ -324,7 +348,7 @@ export async function POST(req: Request): Promise<NextResponse> {
     );
   }
 
-  // 7. The claim timestamp is the stored quota; the window resets 24 h after
+  // 8. The claim timestamp is the stored quota; the window resets 24 h after
   //    the moment it was taken.
   const now = new Date().toISOString();
   const resetAt = new Date(new Date(claim.claimedAt).getTime() + RATE_LIMIT_MS);
